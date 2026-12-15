@@ -20,7 +20,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.net.HttpURLConnection;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -49,6 +48,7 @@ import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.catalina.valves.ValveBase;
 import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.buf.UDecoder;
 
 /*
  * Implementation note:
@@ -89,6 +89,64 @@ public class TestRewriteValve extends TomcatBaseTest {
     @Test
     public void testNonNormalizedPathRewrite() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /b/../a/$1", "/b/%255A", "/b/../a/%255A");
+    }
+
+    @Test
+    public void testChainMatch() throws Exception {
+        // The first rule matches so the chained (second) rule is applied to the result
+        doTestRewrite("RewriteRule ^/a(.*) /b$1 [C]\n" +
+                "RewriteRule ^/b(.*) /c$1", "/a/x", "/c/x");
+    }
+
+    @Test
+    public void testChainHeadNoMatch() throws Exception {
+        // The first rule does not match so the whole chain, including the
+        // terminal rule that would otherwise match, must be skipped. If the
+        // terminal rule were incorrectly applied the request would be rewritten
+        // to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testChainMiddleNoMatch() throws Exception {
+        // The first rule matches but the second (chained) rule does not, so the
+        // rest of the chain, including the terminal rule, must be skipped and
+        // the result of the first rule is retained. If the terminal rule were
+        // incorrectly applied the request would be rewritten to /W/y.
+        doTestRewrite("RewriteRule ^/a(.*) /c$1 [C]\n" +
+                "RewriteRule ^/nomatch(.*) /x$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/a/y", "/c/y");
+    }
+
+    @Test
+    public void testChainHeadNoMatchUnterminated() throws Exception {
+        // The first rule does not match so the whole chain must be skipped,
+        // even when the last rule of the chain also has the chain flag set
+        // (i.e. there is no terminal rule). If the chained rule were
+        // incorrectly applied the request would be rewritten to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1 [C]", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testChainMiddleNoMatchUnterminated() throws Exception {
+        // The first rule matches but the second (chained) rule does not, so the
+        // rest of the chain must be skipped even when there is no terminal
+        // rule. If the last chained rule were incorrectly applied the request
+        // would be rewritten to /W/y.
+        doTestRewrite("RewriteRule ^/a(.*) /c$1 [C]\n" +
+                "RewriteRule ^/nomatch(.*) /x$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1 [C]", "/a/y", "/c/y");
+    }
+
+    @Test
+    public void testNextFlagRestartsAtFirstRule() throws Exception {
+        // The [N] flag must restart processing at the first rule. If processing
+        // restarted at the second rule the first rule would never be applied to
+        // the rewritten URL and the request would end up at /deny/x.
+        doTestRewrite("RewriteRule ^/deny(.*) /W$1\n" +
+                "RewriteRule ^/start(.*) /deny$1 [N]", "/start/x", "/W/x");
     }
 
     // BZ 57863
@@ -1084,6 +1142,12 @@ public class TestRewriteValve extends TomcatBaseTest {
     }
 
 
+    @Test
+    public void testEncodedUriPlus() throws Exception {
+        doTestRewriteWithEncoding("a+b");
+    }
+
+
     private void doTestRewriteWithEncoding(String segment) throws Exception {
         doTestRewriteWithEncoding(segment, segment, null);
     }
@@ -1114,7 +1178,7 @@ public class TestRewriteValve extends TomcatBaseTest {
         String body = res.toString();
         Assert.assertTrue(body, body.contains("REQUEST-URI: /target/" + expectedSegment));
         Assert.assertTrue(body, body.contains("PATH-INFO: /" +
-                URLDecoder.decode(expectedSegment, StandardCharsets.UTF_8)));
+                UDecoder.URLDecode(expectedSegment, StandardCharsets.UTF_8)));
         Assert.assertTrue(body, body.contains("REQUEST-QUERY-STRING: " + expectedQueryString));
     }
 
@@ -1249,6 +1313,99 @@ public class TestRewriteValve extends TomcatBaseTest {
         @Override
         public void contextInitialized(ServletContextEvent sce) {
             sce.getServletContext().setSessionTrackingModes(EnumSet.of(SessionTrackingMode.URL));
+        }
+    }
+
+    @Test
+    public void testOrCondDoesNotSkipNonOrCond() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = getProgrammaticRootContext();
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration(
+                "RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                        "RewriteCond %{HTTP_HOST} 127.0.0.1\n" +
+                        "RewriteCond %{REQUEST_URI} ^/admin\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]");
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/other", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/other", res, false);
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        res.setCharset(StandardCharsets.UTF_8);
+        String body = res.toString();
+        Assert.assertTrue(body, body.contains("REQUEST-URI: /other"));
+    }
+
+    @Test
+    public void testOrCondLastOfGroupDoesNotSkipNonOrCond() throws Exception {
+        // (C1 OR C2) AND C3 with C1 false, C2 true, C3 false - no rewrite
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch.invalid [OR]\n" +
+                "RewriteCond %{HTTP_HOST} localhost\n" +
+                "RewriteCond %{REQUEST_URI} ^/admin.*\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", HttpServletResponse.SC_OK);
+    }
+
+    @Test
+    public void testOrCondNonOrCondIsNotAlternative() throws Exception {
+        // (C1 OR C2) AND C3 with C1 false, C2 false, C3 true - no rewrite
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch1.invalid [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch2.invalid\n" +
+                "RewriteCond %{REQUEST_URI} ^/other.*\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", HttpServletResponse.SC_OK);
+    }
+
+    @Test
+    public void testOrCondGroupAndNonOrCondMatch() throws Exception {
+        // (C1 OR C2) AND C3 with C1 true, C3 true - rewrite
+        doTestOrCond("RewriteCond %{HTTP_HOST} localhost [OR]\n" +
+                "RewriteCond %{HTTP_HOST} 127.0.0.1\n" +
+                "RewriteCond %{REQUEST_URI} ^/other.*\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", HttpServletResponse.SC_FOUND);
+    }
+
+    @Test
+    public void testOrCondChainLastMatch() throws Exception {
+        // C1 OR C2 OR C3 with only C3 true - rewrite
+        doTestOrCond("RewriteCond %{HTTP_HOST} nomatch1.invalid [OR]\n" +
+                "RewriteCond %{HTTP_HOST} nomatch2.invalid [OR]\n" +
+                "RewriteCond %{REQUEST_URI} ^/other.*\n" +
+                "RewriteRule ^(.*) /blocked$1 [R]", HttpServletResponse.SC_FOUND);
+    }
+
+    private void doTestOrCond(String config, int expectedRc) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = getProgrammaticRootContext();
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration(config);
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/other", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/other", res, false);
+
+        Assert.assertEquals(expectedRc, rc);
+
+        if (expectedRc == HttpServletResponse.SC_OK) {
+            res.setCharset(StandardCharsets.UTF_8);
+            String body = res.toString();
+            Assert.assertTrue(body, body.contains("REQUEST-URI: /other"));
         }
     }
 }
